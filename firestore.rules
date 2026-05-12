@@ -1,0 +1,115 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ── Helpers ────────────────────────────────────────────────────────────
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function role() {
+      return userDoc().data.role;
+    }
+
+    function branchId() {
+      return userDoc().data.get('branchId', null);
+    }
+
+    function isAdmin()    { return signedIn() && role() == 'ADMIN'; }
+    function isStaff()    { return signedIn() && role() == 'STAFF'; }
+    function isRider()    { return signedIn() && role() == 'RIDER'; }
+    function isCustomer() { return signedIn() && role() == 'CUSTOMER'; }
+
+    function isActive() {
+      return userDoc().data.get('active', true) == true;
+    }
+
+    // ── users ──────────────────────────────────────────────────────────────
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      // Customer self-signup: only allow creating own doc with role=CUSTOMER and active=true.
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.role == 'CUSTOMER'
+        && request.resource.data.active == true;
+      // Self-update is allowed only for non-privileged fields.
+      allow update: if signedIn() && (
+        isAdmin() ||
+        (request.auth.uid == uid &&
+         request.resource.data.role == resource.data.role &&
+         request.resource.data.get('branchId', null) == resource.data.get('branchId', null) &&
+         request.resource.data.get('active', true) == resource.data.get('active', true))
+      );
+      allow delete: if isAdmin();
+    }
+
+    // ── branches ───────────────────────────────────────────────────────────
+    match /branches/{branchId} {
+      allow read: if signedIn();
+      allow create, update, delete: if isAdmin();
+
+      // Per-branch menu availability overrides.
+      match /menu/{menuItemId} {
+        allow read: if signedIn();
+        allow write: if isAdmin();
+      }
+    }
+
+    // ── menuItems (global catalog) ─────────────────────────────────────────
+    match /menuItems/{menuItemId} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    // ── orders ─────────────────────────────────────────────────────────────
+    match /orders/{orderId} {
+
+      // Customer self-create on their own behalf.
+      allow create: if isCustomer() && isActive()
+        && request.resource.data.customerUid == request.auth.uid
+        && request.resource.data.status == 'PENDING';
+
+      allow read: if signedIn() && (
+        isAdmin() ||
+        (isCustomer() && resource.data.customerUid == request.auth.uid) ||
+        (isStaff() && resource.data.branchId == branchId()) ||
+        (isRider() && resource.data.get('riderUid', null) == request.auth.uid)
+      );
+
+      // Status transitions are validated client-side via OrdersRepository and
+      // backed by Cloud Functions for server enforcement. The rules below
+      // cover the common safe cases so the app works without functions.
+      allow update: if signedIn() && (
+        isAdmin() ||
+        (isStaff() && resource.data.branchId == branchId()) ||
+        (isRider() && (
+          resource.data.get('riderUid', null) == request.auth.uid ||
+          // staff may set riderUid -> after that rider can update
+          request.resource.data.get('riderUid', null) == request.auth.uid
+        )) ||
+        (isCustomer()
+          && resource.data.customerUid == request.auth.uid
+          && request.resource.data.status == 'CANCELLED'
+          && resource.data.status == 'PENDING')
+      );
+
+      allow delete: if isAdmin();
+
+      // Audit events (write-only via repo / Cloud Functions).
+      match /events/{eventId} {
+        allow read: if signedIn() && (
+          isAdmin() ||
+          (isCustomer() && get(/databases/$(database)/documents/orders/$(orderId)).data.customerUid == request.auth.uid) ||
+          (isStaff() && get(/databases/$(database)/documents/orders/$(orderId)).data.branchId == branchId()) ||
+          (isRider() && get(/databases/$(database)/documents/orders/$(orderId)).data.get('riderUid', null) == request.auth.uid)
+        );
+        allow create: if signedIn();
+        allow update, delete: if false;
+      }
+    }
+  }
+}
